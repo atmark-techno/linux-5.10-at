@@ -45,7 +45,8 @@ struct imx_rpmsg_head {
 	u8 minor;
 	u8 type;
 	u8 cmd;
-	u8 reserved[5];
+	u8 prio;
+	u8 reserved[4];
 } __packed;
 
 /* RPMSG_BUF_SIZE - sizeof(struct rpmsg_hdr), max length we can use
