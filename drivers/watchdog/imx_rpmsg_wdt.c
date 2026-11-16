@@ -24,6 +24,8 @@
 
 #define WDOG_RPMSG_TIMEOUT_MS                    500
 #define WDOG_RPMSG_VERSION                       0x0001
+/* Use lower priorities for non-critical SRTM traffic. */
+#define WDOG_RPMSG_PRIORITY                      240
 
 #define WDOG_RPMSG_DEFAULT_TIME			60
 
@@ -108,6 +110,7 @@ static int rpmsg_wdog_send_and_wait(struct imx_rpmsg_wdog *rpwdog,
 	msg->header.major = WDOG_RPMSG_VERSION;
 	msg->header.minor = WDOG_RPMSG_VERSION >> 8;
 	msg->header.type = SRTM_MessageTypeRequest;
+	msg->header.prio = WDOG_RPMSG_PRIORITY;
 
 	mutex_lock(&rpwdog->lock);
 	reinit_completion(&rpwdog->cmd_complete);
