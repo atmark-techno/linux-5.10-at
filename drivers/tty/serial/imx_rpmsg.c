@@ -9,6 +9,7 @@
 #include <linux/idr.h>
 #include <linux/imx_rpmsg.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -26,6 +27,14 @@
 #define DEV_NAME	"ttyrpmsg"
 
 #define RPMSG_TIMEOUT   1000
+/*
+ * M33 handles UART TX synchronously in the shared SRTM dispatcher. Keep
+ * each request short enough to service the watchdog (500 ms reply timeout)
+ * and other channels between transfers. Reject transmission if even one
+ * UART frame cannot fit within this budget.
+ */
+#define RPMSG_TX_MAX_TIME_MS (500 / 2)
+#define RPMSG_TX_MAX_TIME_NS (RPMSG_TX_MAX_TIME_MS * NSEC_PER_MSEC)
 /* Further improvement: could count compatible nodes with e.g.
  * `for_each_compatible_node(dn, NULL, "xxx") count++;`
  * and allocate dynamically */
@@ -104,6 +113,7 @@ struct imx_rpmsg_port {
 	struct mctrl_gpios	*gpios;
 
 	struct mutex		tx_lock;
+	unsigned int		tx_max_size;	/* protected by tx_lock */
 	struct completion	cmd_complete;
 	u8			last_retcode;
 	u8			last_request_id;
@@ -140,6 +150,39 @@ struct rpmsg_uart {
 /* We need these to be global because rpmsg_probe has no way to pass
  * values to the platform_probe */
 static struct rpmsg_uart uart_rpmsg;
+
+static u64 imx_rpmsg_uart_frame_time_ns(struct ktermios *termios)
+{
+	tcflag_t cflag = termios->c_cflag;
+	unsigned int baud = tty_termios_baud_rate(termios);
+	unsigned char bits;
+
+	if (!baud)
+		return 0;
+
+	/* One start bit, seven or eight data bits, and one stop bit. */
+	bits = (cflag & CSIZE) == CS7 ? 9 : 10;
+	if (cflag & PARENB)
+		bits++;
+	if (cflag & CSTOPB)
+		bits++;
+
+	/* Round up the frame time to keep each request within the TX budget. */
+	return DIV_ROUND_UP_ULL((u64)bits * NSEC_PER_SEC, baud);
+}
+
+static void imx_rpmsg_uart_update_tx_max_size(struct imx_rpmsg_port *rport,
+					      struct ktermios *termios)
+{
+	u64 frame_time;
+
+	frame_time = imx_rpmsg_uart_frame_time_ns(termios);
+	if (!frame_time)
+		return;
+
+	rport->tx_max_size = min_t(u64, RPMSG_MAX_SIZE,
+				   div64_u64(RPMSG_TX_MAX_TIME_NS, frame_time));
+}
 
 static int imx_rpmsg_uart_cb(struct rpmsg_device *rpdev, void *data, int len,
 			     void *priv, u32 src)
@@ -222,21 +265,25 @@ static int imx_rpmsg_uart_send_and_wait(struct imx_rpmsg_port *rport,
 					const void *data, size_t len,
 					bool wait, bool fallback_expected)
 {
+	size_t tx_len = len;
 	int err;
 
 	BUILD_BUG_ON(sizeof(struct imx_rpmsg_tty_msg) > RPMSG_MAX_PAYLOAD_SIZE);
 	BUG_ON(len > RPMSG_MAX_SIZE);
 
+	mutex_lock(&rport->tx_lock);
+	if (msg->header.cmd == TTY_RPMSG_COMMAND_PAYLOAD)
+		tx_len = min_t(size_t, len, rport->tx_max_size);
+
 	msg->header.cate = IMX_RPMSG_TTY;
 	msg->header.major = TTY_RPMSG_MAJOR;
 	msg->header.minor = TTY_RPMSG_MINOR;
 	msg->header.type = TTY_RPMSG_REQUEST;
-	msg->len = len;
+	msg->len = tx_len;
 	msg->port_idx = rport->port.line;
-	memcpy(msg->buf, data, len);
+	memcpy(msg->buf, data, tx_len);
 
 	reinit_completion(&rport->cmd_complete);
-	mutex_lock(&rport->tx_lock);
 	spin_lock_irq(&rport->request_id_lock);
 	rport->inflight_request_id = rport->last_request_id++;
 	spin_unlock_irq(&rport->request_id_lock);
@@ -244,7 +291,7 @@ static int imx_rpmsg_uart_send_and_wait(struct imx_rpmsg_port *rport,
 	if (!wait)
 		rport->inflight_request_id = 0xffff;
 
-	err = rpmsg_send(rport->rpdev->ept, msg, imx_rpmsg_uart_msg_size(len));
+	err = rpmsg_send(rport->rpdev->ept, msg, imx_rpmsg_uart_msg_size(tx_len));
 	if (err) {
 		dev_err(&rport->rpdev->dev, "rpmsg_send failed: %d\n", err);
 		goto err_out;
@@ -272,6 +319,16 @@ static int imx_rpmsg_uart_send_and_wait(struct imx_rpmsg_port *rport,
 		}
 		err = -EINVAL;
 		goto err_out;
+	}
+	if (msg->header.cmd == TTY_RPMSG_COMMAND_SET_TERMIOS) {
+		struct ktermios termios = msg->termios;
+
+		imx_rpmsg_uart_update_tx_max_size(rport, &termios);
+	} else if (msg->header.cmd == TTY_RPMSG_COMMAND_SET_CFLAG) {
+		struct ktermios termios = { };
+
+		memcpy(&termios.c_cflag, data, sizeof(termios.c_cflag));
+		imx_rpmsg_uart_update_tx_max_size(rport, &termios);
 	}
 	err = 0;
 
@@ -317,6 +374,8 @@ static void imx_rpmsg_uart_tx_work(struct work_struct *ws)
 		ret = imx_rpmsg_uart_send_and_wait(rport, &msg,
 						   &xmit->buf[xmit->tail],
 						   len, true, false);
+		/* Only consume the bytes included in this request. */
+		len = msg.len;
 		if (ret) {
 			/* The type of error cannot be determined, so
 			 * the error count cannot be incremented. */
@@ -422,6 +481,7 @@ _imx_rpmsg_uart_set_termios(struct uart_port *port, struct ktermios *termios,
 	struct imx_rpmsg_tty_msg msg = {
 		.header.cmd = TTY_RPMSG_COMMAND_SET_TERMIOS,
 	};
+	u64 frame_time;
 
 	if (!old || ((termios->c_cflag == old->c_cflag) &&
 		     (termios->c_ospeed == old->c_ospeed)))
@@ -452,6 +512,16 @@ _imx_rpmsg_uart_set_termios(struct uart_port *port, struct ktermios *termios,
 	/* parity must be enabled when CS7 to match 8-bits format */
 	if ((termios->c_cflag & CSIZE) == CS7)
 		termios->c_cflag |= PARENB;
+
+	frame_time = imx_rpmsg_uart_frame_time_ns(termios);
+	if (frame_time > RPMSG_TX_MAX_TIME_NS) {
+		dev_err(&rport->rpdev->dev,
+			"Invalid UART frame time (%llu ms) for %u ms TX budget\n",
+			DIV_ROUND_UP_ULL(frame_time, NSEC_PER_MSEC),
+			RPMSG_TX_MAX_TIME_MS);
+		tty_termios_copy_hw(termios, old);
+		return 0;
+	}
 
 	return imx_rpmsg_uart_send_and_wait(rport, (void *)&msg, termios,
 					    sizeof(*termios), true, true);
@@ -696,6 +766,7 @@ static int imx_rpmsg_uart_platform_probe(struct platform_device *pdev)
 	tty_termios_encode_baud_rate(&init_termios,
 				     IMX_RPMSG_DEFAULT_BAUD,
 				     IMX_RPMSG_DEFAULT_BAUD);
+	imx_rpmsg_uart_update_tx_max_size(rport, &init_termios);
 	ret = imx_rpmsg_uart_init_remote(rport, init_termios.c_cflag);
 	if (ret)
 		goto error;
