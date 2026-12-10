@@ -21,8 +21,8 @@
 #include <linux/dma-mapping.h>
 #include <linux/of_device.h>
 #include <linux/pm_runtime.h>
-#include <linux/sh_dma.h>
 #include <linux/reset.h>
+#include <linux/sh_dma.h>
 #include <linux/spi/spi.h>
 #include <linux/spinlock.h>
 
